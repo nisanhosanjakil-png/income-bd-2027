@@ -1,0 +1,724 @@
+;;; ==========================================================================
+;;; DAGAREA.LSP - Auto Dag Area Detection from Monochrome Mouza TIF Map
+;;; Compatible with: AutoCAD 2007 (AutoLISP + Visual LISP COM)
+;;; Commands:
+;;;   DAGAREA  - Detect plot boundary & area by clicking inside a Dag
+;;;   DAGSET   - Configure gap tolerance, sensitivity, area units, layers
+;;;   DAGHELP  - Display quick command reference
+;;; ==========================================================================
+
+(vl-load-com)
+
+;;; ---------------- Persistent Configuration Helpers ----------------
+
+(defun dag:cfg-get (key def / val)
+  (setq val (getcfg (strcat "AppData/AutoDagArea/" key)))
+  (if (and val (/= val "")) val def)
+)
+
+(defun dag:cfg-set (key val)
+  (setcfg (strcat "AppData/AutoDagArea/" key) val)
+)
+
+(defun dag:get-settings ()
+  (list
+    (cons "MaxGap"        (atoi (dag:cfg-get "MaxGap" "12")))
+    (cons "Threshold"     (atoi (dag:cfg-get "Threshold" "128")))
+    (cons "SimplifyEps"   (atof (dag:cfg-get "SimplifyEps" "1.0")))
+    (cons "Centerline"    (atoi (dag:cfg-get "Centerline" "1")))
+    (cons "MinAreaSqFt"   (atof (dag:cfg-get "MinAreaSqFt" "10.0")))
+    (cons "AreaFactor"    (atof (dag:cfg-get "AreaFactor" "1.0")))
+    (cons "SqFtPerDec"    (atof (dag:cfg-get "SqFtPerDec" "435.6")))
+    (cons "CreatePoly"    (dag:cfg-get "CreatePoly" "Yes"))
+    (cons "InsertText"    (dag:cfg-get "InsertText" "Yes"))
+    (cons "TextHeight"    (atof (dag:cfg-get "TextHeight" "0.0")))
+    (cons "PolyLayer"     (dag:cfg-get "PolyLayer" "DAG_AREA_BOUNDARY"))
+    (cons "TextLayer"     (dag:cfg-get "TextLayer" "DAG_AREA_TEXT"))
+    (cons "HelperExe"     (dag:cfg-get "HelperExe" ""))
+  )
+)
+
+(defun dag:sv (cfg key) (cdr (assoc key cfg)))
+
+;;; ---------------- Layer & Entity Helpers ----------------
+
+(defun dag:ensure-layer (lname color / tbl)
+  (if (not (tblsearch "LAYER" lname))
+    (entmakex
+      (list
+        '(0 . "LAYER")
+        '(100 . "AcDbSymbolTableRecord")
+        '(100 . "AcDbLayerTableRecord")
+        (cons 2 lname)
+        '(70 . 0)
+        (cons 62 color)
+        '(6 . "Continuous")
+      )
+    )
+  )
+)
+
+(defun dag:make-lwpolyline (pts lname zval)
+  (entmakex
+    (append
+      (list
+        '(0 . "LWPOLYLINE")
+        '(100 . "AcDbEntity")
+        (cons 8 lname)
+        '(100 . "AcDbPolyline")
+        (cons 90 (length pts))
+        '(70 . 1)
+        (cons 38 zval)
+      )
+      (mapcar '(lambda (p) (list 10 (car p) (cadr p))) pts)
+      (list '(210 0.0 0.0 1.0))
+    )
+  )
+)
+
+(defun dag:make-mtext (pt txt lname height)
+  (entmakex
+    (list
+      '(0 . "MTEXT")
+      '(100 . "AcDbEntity")
+      (cons 8 lname)
+      '(100 . "AcDbMText")
+      (cons 10 pt)
+      (cons 40 height)
+      '(41 . 0.0)
+      '(71 . 5)
+      '(72 . 5)
+      (cons 1 txt)
+      (cons 7 (getvar "TEXTSTYLE"))
+      '(210 0.0 0.0 1.0)
+    )
+  )
+)
+
+;;; Exact Shoelace polygon area in WCS XY (used if CreatePoly = No)
+(defun dag:poly-area (pts / n i p1 p2 s)
+  (setq n (length pts) i 0 s 0.0)
+  (while (< i n)
+    (setq p1 (nth i pts)
+          p2 (nth (rem (1+ i) n) pts)
+          s  (+ s (- (* (car p1) (cadr p2)) (* (car p2) (cadr p1))))
+          i  (1+ i)
+    )
+  )
+  (* 0.5 (abs s))
+)
+
+;;; ---------------- Image Geometry & Path Resolution ----------------
+
+(defun dag:resolve-image-path (raw / p dwgdir)
+  (setq p (findfile raw))
+  (if (not p)
+    (progn
+      (setq dwgdir (getvar "DWGPREFIX"))
+      (if (and dwgdir (/= dwgdir ""))
+        (setq p (findfile (strcat dwgdir raw)))
+      )
+    )
+  )
+  p
+)
+
+(defun dag:get-image-info (en / ed def_en def_ed raw_path full_path orig uvec vvec sz)
+  (setq ed (entget en))
+  (if (/= (cdr (assoc 0 ed)) "IMAGE")
+    nil
+    (progn
+      (setq def_en (cdr (assoc 340 ed)))
+      (if (not def_en)
+        nil
+        (progn
+          (setq def_ed (entget def_en)
+                raw_path (cdr (assoc 1 def_ed))
+                full_path (dag:resolve-image-path raw_path)
+                orig (cdr (assoc 10 ed))
+                uvec (cdr (assoc 11 ed))
+                vvec (cdr (assoc 12 ed))
+                sz   (cdr (assoc 13 ed))
+          )
+          (list
+            (cons "ename" en)
+            (cons "path"  (if full_path full_path raw_path))
+            (cons "valid" (if full_path T nil))
+            (cons "orig"  orig)
+            (cons "u"     uvec)
+            (cons "v"     vvec)
+            (cons "w"     (fix (+ 0.5 (car sz))))
+            (cons "h"     (fix (+ 0.5 (cadr sz))))
+          )
+        )
+      )
+    )
+  )
+)
+
+;;; Convert WCS point (x y z) to raster pixel (col row) using exact 2x2 inverse
+(defun dag:wcs-to-px (pt info / o u v w h dx dy det uu vv col row)
+  (setq o (cdr (assoc "orig" info))
+        u (cdr (assoc "u" info))
+        v (cdr (assoc "v" info))
+        w (cdr (assoc "w" info))
+        h (cdr (assoc "h" info))
+        dx (- (car pt) (car o))
+        dy (- (cadr pt) (cadr o))
+        det (- (* (car u) (cadr v)) (* (cadr u) (car v)))
+  )
+  (if (< (abs det) 1e-14)
+    nil
+    (progn
+      (setq uu (/ (- (* dx (cadr v)) (* dy (car v))) det)
+            vv (/ (- (* (car u) dy) (* (cadr u) dx)) det)
+            col (fix (if (< uu 0.0) -1.0 uu))
+            row (fix (if (< (- h vv) 0.0) -1.0 (- h vv)))
+      )
+      (if (and (>= col 0) (< col w) (>= row 0) (< row h))
+        (list col row)
+        nil
+      )
+    )
+  )
+)
+
+;;; Convert raster coordinate (rx ry) to WCS (wx wy wz)
+(defun dag:px-to-wcs (rx ry info / o u v h vy)
+  (setq o  (cdr (assoc "orig" info))
+        u  (cdr (assoc "u" info))
+        v  (cdr (assoc "v" info))
+        h  (cdr (assoc "h" info))
+        vy (- (float h) ry)
+  )
+  (list
+    (+ (car o) (* rx (car u)) (* vy (car v)))
+    (+ (cadr o) (* rx (cadr u)) (* vy (cadr v)))
+    (caddr o)
+  )
+)
+
+(defun dag:find-all-images (/ ss i lst)
+  (setq ss (ssget "_X" (list '(0 . "IMAGE") (cons 410 (getvar "CTAB")))))
+  (if ss
+    (progn
+      (setq i 0 lst nil)
+      (while (< i (sslength ss))
+        (setq lst (cons (ssname ss i) lst))
+        (setq i (1+ i))
+      )
+      (reverse lst)
+    )
+    nil
+  )
+)
+
+(defun dag:select-image-interactive (/ sel en ed)
+  (setq en nil)
+  (while (not en)
+    (setq sel (entsel "\nSelect Mouza TIF raster image: "))
+    (if sel
+      (progn
+        (setq ed (entget (car sel)))
+        (if (= (cdr (assoc 0 ed)) "IMAGE")
+          (setq en (car sel))
+          (princ "\nSelected object is not a raster IMAGE. Try again.")
+        )
+      )
+      (if (= (getvar "ERRNO") 52)
+        (setq en 'ABORT)
+        (princ "\nNothing selected.")
+      )
+    )
+  )
+  (if (= en 'ABORT) nil en)
+)
+
+(defun dag:pick-image-for-point (wcs_pt imgs last_img / matches img info)
+  (setq matches nil)
+  (foreach img imgs
+    (setq info (dag:get-image-info img))
+    (if (and info (dag:wcs-to-px wcs_pt info))
+      (setq matches (cons img matches))
+    )
+  )
+  (cond
+    ((= (length matches) 1) (car matches))
+    ((and (> (length matches) 1) last_img (member last_img matches)) last_img)
+    ((> (length matches) 1)
+      (princ "\nMultiple overlapping TIF images found at clicked point.")
+      (dag:select-image-interactive)
+    )
+    (T nil)
+  )
+)
+
+;;; ---------------- External Helper Execution ----------------
+
+(defun dag:locate-helper (cfg / saved exe dwgdir)
+  (setq saved (dag:sv cfg "HelperExe"))
+  (cond
+    ((and saved (/= saved "") (findfile saved)) saved)
+    ((findfile "dag_trace.exe") (findfile "dag_trace.exe"))
+    ((and (setq dwgdir (getvar "DWGPREFIX")) (findfile (strcat dwgdir "dag_trace.exe")))
+     (findfile (strcat dwgdir "dag_trace.exe")))
+    (T
+     (princ "\nLocate dag_trace.exe helper executable...")
+     (setq exe (getfiled "Locate dag_trace.exe" "dag_trace.exe" "exe" 0))
+     (if exe
+       (progn (dag:cfg-set "HelperExe" exe) exe)
+       nil
+     )
+    )
+  )
+)
+
+(defun dag:run-helper (exe job_path out_path / wsh cmd rc tries done)
+  (if (findfile out_path) (vl-file-delete out_path))
+  (setq wsh (vl-catch-all-apply 'vlax-get-or-create-object (list "WScript.Shell")))
+  (if (and wsh (not (vl-catch-all-error-p wsh)))
+    (progn
+      (setq cmd (strcat "\"" exe "\" \"" job_path "\" \"" out_path "\""))
+      (setq rc (vl-catch-all-apply 'vlax-invoke-method (list wsh "Run" cmd 0 :vlax-true)))
+      (vl-catch-all-apply 'vlax-release-object (list wsh))
+      (if (vl-catch-all-error-p rc)
+        nil
+        (if (findfile out_path) T nil)
+      )
+    )
+    (progn
+      (startapp (strcat "\"" exe "\"") (strcat "\"" job_path "\" \"" out_path "\""))
+      (setq tries 0 done nil)
+      (while (and (< tries 300) (not done))
+        (command "_.DELAY" 100)
+        (if (findfile out_path) (setq done T))
+        (setq tries (1+ tries))
+      )
+      done
+    )
+  )
+)
+
+(defun dag:split-space (str / pos a b)
+  (setq str (vl-string-trim " \t\r\n" str))
+  (setq pos (vl-string-position 32 str))
+  (if pos
+    (list (substr str 1 pos) (vl-string-trim " \t" (substr str (+ pos 2))))
+    (list str "")
+  )
+)
+
+(defun dag:read-output (out_path / f line status center area_px bridges pts npts sp pair)
+  (setq f (open out_path "r"))
+  (if (not f)
+    (list (cons "status" "ERR") (cons "msg" "Cannot open helper output file."))
+    (progn
+      (setq status (read-line f))
+      (if (and status (= (substr status 1 3) "ERR"))
+        (progn
+          (close f)
+          (list (cons "status" "ERR") (cons "msg" (substr status 5)))
+        )
+        (if (/= status "OK")
+          (progn
+            (close f)
+            (list (cons "status" "ERR") (cons "msg" "Unexpected helper output format."))
+          )
+          (progn
+            (setq pts nil center '(0.0 0.0) area_px 0.0 bridges 0 npts 0)
+            (while (setq line (read-line f))
+              (setq sp (dag:split-space line))
+              (cond
+                ((= (car sp) "CENTER")
+                 (setq pair (dag:split-space (cadr sp)))
+                 (setq center (list (atof (car pair)) (atof (cadr pair))))
+                )
+                ((= (car sp) "AREA_PX")
+                 (setq area_px (atof (cadr sp)))
+                )
+                ((= (car sp) "BRIDGES")
+                 (setq bridges (atoi (cadr sp)))
+                )
+                ((= (car sp) "POINTS")
+                 (setq npts (atoi (cadr sp)))
+                )
+                ((and (/= (car sp) "IMG") (/= (car sp) "SEED") (/= (car sp) ""))
+                 (setq pts (cons (list (atof (car sp)) (atof (cadr sp))) pts))
+                )
+              )
+            )
+            (close f)
+            (list
+              (cons "status" "OK")
+              (cons "center" center)
+              (cons "area_px" area_px)
+              (cons "bridges" bridges)
+              (cons "pts" (reverse pts))
+            )
+          )
+        )
+      )
+    )
+  )
+)
+
+;;; ---------------- Settings Command: DAGSET ----------------
+
+(defun c:DAGSET (/ cfg done opt iv fv sv)
+  (setq done nil)
+  (while (not done)
+    (setq cfg (dag:get-settings))
+    (princ "\n================ AUTO DAG AREA SETTINGS ================")
+    (princ (strcat "\n [1] Max Gap Tolerance (px)      : " (itoa (dag:sv cfg "MaxGap"))))
+    (princ (strcat "\n [2] Black Threshold (1..254)    : " (itoa (dag:sv cfg "Threshold"))))
+    (princ (strcat "\n [3] Curve Simplify (px)         : " (rtos (dag:sv cfg "SimplifyEps") 2 2)))
+    (princ (strcat "\n [4] Snap to Wall Centerline     : " (if (= (dag:sv cfg "Centerline") 1) "Yes" "No")))
+    (princ (strcat "\n [5] Min Plot Area (sq.ft)       : " (rtos (dag:sv cfg "MinAreaSqFt") 2 2)))
+    (princ (strcat "\n [6] Area Factor (Dwg->SqFt)     : " (rtos (dag:sv cfg "AreaFactor") 2 6)))
+    (princ (strcat "\n [7] Sq.Ft per Decimal           : " (rtos (dag:sv cfg "SqFtPerDec") 2 2)))
+    (princ (strcat "\n [8] Create Closed Polyline      : " (dag:sv cfg "CreatePoly")))
+    (princ (strcat "\n [9] Insert Area Text            : " (dag:sv cfg "InsertText")))
+    (princ (strcat "\n[10] Text Height (0 = Auto)      : " (rtos (dag:sv cfg "TextHeight") 2 3)))
+    (princ (strcat "\n[11] Boundary Layer              : " (dag:sv cfg "PolyLayer")))
+    (princ (strcat "\n[12] Text Layer                  : " (dag:sv cfg "TextLayer")))
+    (princ (strcat "\n[13] Helper EXE Path             : " (if (= (dag:sv cfg "HelperExe") "") "<Auto>" (dag:sv cfg "HelperExe"))))
+    (princ "\n========================================================")
+
+    (initget "1 2 3 4 5 6 7 8 9 10 11 12 13 Reset Done")
+    (setq opt (getkword "\nSelect option [1-13/Reset/Done] <Done>: "))
+    (cond
+      ((or (not opt) (= opt "Done")) (setq done T))
+      ((= opt "Reset")
+       (dag:cfg-set "MaxGap" "12")
+       (dag:cfg-set "Threshold" "128")
+       (dag:cfg-set "SimplifyEps" "1.0")
+       (dag:cfg-set "Centerline" "1")
+       (dag:cfg-set "MinAreaSqFt" "10.0")
+       (dag:cfg-set "AreaFactor" "1.0")
+       (dag:cfg-set "SqFtPerDec" "435.6")
+       (dag:cfg-set "CreatePoly" "Yes")
+       (dag:cfg-set "InsertText" "Yes")
+       (dag:cfg-set "TextHeight" "0.0")
+       (dag:cfg-set "PolyLayer" "DAG_AREA_BOUNDARY")
+       (dag:cfg-set "TextLayer" "DAG_AREA_TEXT")
+       (princ "\nSettings reset to defaults.")
+      )
+      ((= opt "1")
+       (initget 4)
+       (setq iv (getint (strcat "\nMaximum gap tolerance in pixels <" (itoa (dag:sv cfg "MaxGap")) ">: ")))
+       (if iv (dag:cfg-set "MaxGap" (itoa iv)))
+      )
+      ((= opt "2")
+       (initget 6)
+       (setq iv (getint (strcat "\nBlack sensitivity threshold 1..254 (lower = darker only) <" (itoa (dag:sv cfg "Threshold")) ">: ")))
+       (if (and iv (>= iv 1) (<= iv 254)) (dag:cfg-set "Threshold" (itoa iv)))
+      )
+      ((= opt "3")
+       (initget 4)
+       (setq fv (getreal (strcat "\nPolyline curve simplification in pixels (0.5=dense, 1.5=light) <" (rtos (dag:sv cfg "SimplifyEps") 2 2) ">: ")))
+       (if fv (dag:cfg-set "SimplifyEps" (rtos fv 2 3)))
+      )
+      ((= opt "4")
+       (initget "Yes No")
+       (setq sv (getkword "\nSnap contour to black boundary centerline? [Yes/No] <Yes>: "))
+       (if sv (dag:cfg-set "Centerline" (if (= sv "Yes") "1" "0")))
+      )
+      ((= opt "5")
+       (initget 4)
+       (setq fv (getreal (strcat "\nMinimum valid plot area in sq.ft <" (rtos (dag:sv cfg "MinAreaSqFt") 2 2) ">: ")))
+       (if fv (dag:cfg-set "MinAreaSqFt" (rtos fv 2 3)))
+      )
+      ((= opt "6")
+       (initget "Feet Meters Inches Links Custom")
+       (setq sv (getkword "\nDrawing units? [Feet/Meters/Inches/Links/Custom] <Custom>: "))
+       (cond
+         ((= sv "Feet")   (dag:cfg-set "AreaFactor" "1.0"))
+         ((= sv "Meters") (dag:cfg-set "AreaFactor" "10.763910417"))
+         ((= sv "Inches") (dag:cfg-set "AreaFactor" "0.0069444444"))
+         ((= sv "Links")  (dag:cfg-set "AreaFactor" "0.4356"))
+         (T
+          (initget 6)
+          (setq fv (getreal (strcat "\nMultiplier (1 drawing sq.unit -> sq.ft) <" (rtos (dag:sv cfg "AreaFactor") 2 6) ">: ")))
+          (if fv (dag:cfg-set "AreaFactor" (rtos fv 2 8)))
+         )
+       )
+      )
+      ((= opt "7")
+       (initget 6)
+       (setq fv (getreal (strcat "\nSq.Ft per Decimal (Bangladesh default = 435.6) <" (rtos (dag:sv cfg "SqFtPerDec") 2 2) ">: ")))
+       (if fv (dag:cfg-set "SqFtPerDec" (rtos fv 2 4)))
+      )
+      ((= opt "8")
+       (initget "Yes No")
+       (setq sv (getkword "\nCreate closed polyline? [Yes/No] <Yes>: "))
+       (if sv (dag:cfg-set "CreatePoly" sv))
+      )
+      ((= opt "9")
+       (initget "Yes No")
+       (setq sv (getkword "\nInsert area text at plot center? [Yes/No] <Yes>: "))
+       (if sv (dag:cfg-set "InsertText" sv))
+      )
+      ((= opt "10")
+       (initget 4)
+       (setq fv (getreal (strcat "\nText height in drawing units (0 = Auto-fit) <" (rtos (dag:sv cfg "TextHeight") 2 3) ">: ")))
+       (if fv (dag:cfg-set "TextHeight" (rtos fv 2 4)))
+      )
+      ((= opt "11")
+       (setq sv (getstring T (strcat "\nBoundary layer name <" (dag:sv cfg "PolyLayer") ">: ")))
+       (if (and sv (/= (vl-string-trim " " sv) "")) (dag:cfg-set "PolyLayer" (vl-string-trim " " sv)))
+      )
+      ((= opt "12")
+       (setq sv (getstring T (strcat "\nArea text layer name <" (dag:sv cfg "TextLayer") ">: ")))
+       (if (and sv (/= (vl-string-trim " " sv) "")) (dag:cfg-set "TextLayer" (vl-string-trim " " sv)))
+      )
+      ((= opt "13")
+       (setq sv (getfiled "Locate dag_trace.exe" "dag_trace.exe" "exe" 0))
+       (if sv (dag:cfg-set "HelperExe" sv))
+      )
+    )
+  )
+  (princ)
+)
+
+;;; ---------------- Main Command: DAGAREA ----------------
+
+(defun c:DAGAREA (/ *error* old_cmdecho cfg exe imgs cur_img last_created loop
+                    resp wcs_pt info px_pt px_per_unit min_area_px tmpdir job_path out_path
+                    jf res wcs_pts wcs_center area_draw area_sqft area_dec
+                    pl_ent txt_ent lbl tht doc undo_started created_stack)
+
+  (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)))
+  (setq old_cmdecho (getvar "CMDECHO"))
+  (setvar "CMDECHO" 0)
+  (setq undo_started nil)
+
+  (defun *error* (msg)
+    (if undo_started
+      (vl-catch-all-apply 'vla-EndUndoMark (list doc))
+    )
+    (setvar "CMDECHO" old_cmdecho)
+    (if (and msg (not (wcmatch (strcase msg) "*BREAK*,*CANCEL*,*EXIT*")))
+      (princ (strcat "\nDAGAREA Error: " msg))
+    )
+    (princ)
+  )
+
+  (setq cfg (dag:get-settings))
+  (setq exe (dag:locate-helper cfg))
+  (if (not exe)
+    (progn
+      (alert "Cannot locate dag_trace.exe. Run DAGSET option [13] or place dag_trace.exe in an AutoCAD Support folder.")
+      (setvar "CMDECHO" old_cmdecho)
+      (exit)
+    )
+  )
+
+  (setq imgs (dag:find-all-images))
+  (if (not imgs)
+    (progn
+      (alert "No raster IMAGE entities found in the current layout/model space.")
+      (setvar "CMDECHO" old_cmdecho)
+      (exit)
+    )
+  )
+
+  ;; If exactly 1 image exists, bind it automatically; if multiple, let click/Select decide
+  (setq cur_img (if (= (length imgs) 1) (car imgs) nil))
+  (setq created_stack nil)
+  (setq tmpdir (getvar "TEMPPREFIX"))
+  (if (or (not tmpdir) (= tmpdir "")) (setq tmpdir (strcat (getenv "TEMP") "\\")))
+  (setq job_path (strcat tmpdir "dag_job.txt"))
+  (setq out_path (strcat tmpdir "dag_out.txt"))
+
+  (princ "\nDAGAREA ready. Click inside a Dag plot to trace boundary and calculate area.")
+
+  (setq loop T)
+  (while loop
+    (setq cfg (dag:get-settings))
+    (initget "Select Settings Undo Exit")
+    (setq resp (getpoint "\nClick inside Dag plot [Select image/Settings/Undo/Exit] <Exit>: "))
+    (cond
+      ((or (not resp) (= resp "Exit"))
+       (setq loop nil)
+      )
+      ((= resp "Settings")
+       (c:DAGSET)
+      )
+      ((= resp "Select")
+       (setq last_created (dag:select-image-interactive))
+       (if last_created (setq cur_img last_created))
+      )
+      ((= resp "Undo")
+       (if created_stack
+         (progn
+           (setq last_created (car created_stack)
+                 created_stack (cdr created_stack))
+           (foreach ent last_created
+             (if (and ent (entget ent)) (entdel ent))
+           )
+           (princ "\nLast Dag boundary & text undone.")
+         )
+         (princ "\nNothing to undo in this DAGAREA session.")
+       )
+      )
+      ((listp resp)
+       (setq wcs_pt (trans resp 1 0))
+       ;; Determine image covering clicked point
+       (if (and cur_img (dag:wcs-to-px wcs_pt (dag:get-image-info cur_img)))
+         (setq info (dag:get-image-info cur_img))
+         (progn
+           (setq cur_img (dag:pick-image-for-point wcs_pt imgs cur_img))
+           (if (not cur_img)
+             (setq cur_img (dag:select-image-interactive))
+           )
+           (setq info (if cur_img (dag:get-image-info cur_img) nil))
+         )
+       )
+
+       (if (not info)
+         (princ "\nNo valid TIF image selected.")
+         (if (not (cdr (assoc "valid" info)))
+           (alert (strcat "TIF image file not found on disk:\n" (cdr (assoc "path" info))))
+           (progn
+             (setq px_pt (dag:wcs-to-px wcs_pt info))
+             (if (not px_pt)
+               (princ "\nClicked point is outside the selected TIF image.")
+               (progn
+                 ;; Compute approximate pixel area corresponding to MinAreaSqFt
+                 (setq px_per_unit
+                   (/ 1.0
+                      (max 1e-12
+                        (abs (- (* (car (cdr (assoc "u" info))) (cadr (cdr (assoc "v" info))))
+                                (* (cadr (cdr (assoc "u" info))) (car (cdr (assoc "v" info)))))))))
+                 (setq min_area_px
+                   (max 10.0
+                     (* (/ (dag:sv cfg "MinAreaSqFt") (max 1e-12 (dag:sv cfg "AreaFactor")))
+                        px_per_unit 0.5)))
+
+                 ;; Write job file for dag_trace.exe
+                 (setq jf (open job_path "w"))
+                 (if (not jf)
+                   (alert (strcat "Cannot write temp job file: " job_path))
+                   (progn
+                     (write-line (cdr (assoc "path" info)) jf)
+                     (write-line (strcat (itoa (car px_pt)) " " (itoa (cadr px_pt))) jf)
+                     (write-line (itoa (dag:sv cfg "MaxGap")) jf)
+                     (write-line (itoa (dag:sv cfg "Threshold")) jf)
+                     (write-line (rtos min_area_px 2 2) jf)
+                     (write-line (rtos (dag:sv cfg "SimplifyEps") 2 3) jf)
+                     (write-line (itoa (dag:sv cfg "Centerline")) jf)
+                     (close jf)
+
+                     (princ "\nTracing Dag boundary...")
+                     (if (not (dag:run-helper exe job_path out_path))
+                       (alert "Failed to execute dag_trace.exe or timed out.")
+                       (progn
+                         (setq res (dag:read-output out_path))
+                         (if (/= (cdr (assoc "status" res)) "OK")
+                           (princ (strcat "\n[DAGAREA] " (cdr (assoc "msg" res))))
+                           (progn
+                             ;; Convert contour & center back to AutoCAD WCS coordinates
+                             (setq wcs_pts
+                               (mapcar '(lambda (p) (dag:px-to-wcs (car p) (cadr p) info))
+                                       (cdr (assoc "pts" res))))
+                             (setq wcs_center
+                               (dag:px-to-wcs (car (cdr (assoc "center" res)))
+                                              (cadr (cdr (assoc "center" res)))
+                                              info))
+
+                             (vla-StartUndoMark doc)
+                             (setq undo_started T)
+                             (setq pl_ent nil txt_ent nil)
+
+                             (if (= (dag:sv cfg "CreatePoly") "Yes")
+                               (progn
+                                 (dag:ensure-layer (dag:sv cfg "PolyLayer") 1)
+                                 (setq pl_ent (dag:make-lwpolyline
+                                                wcs_pts
+                                                (dag:sv cfg "PolyLayer")
+                                                (caddr (cdr (assoc "orig" info)))))
+                                 (setq area_draw (vla-get-Area (vlax-ename->vla-object pl_ent)))
+                               )
+                               (setq area_draw (dag:poly-area wcs_pts))
+                             )
+
+                             (setq area_sqft (* area_draw (dag:sv cfg "AreaFactor"))
+                                   area_dec  (/ area_sqft (max 1e-9 (dag:sv cfg "SqFtPerDec"))))
+
+                             (if (< area_sqft (dag:sv cfg "MinAreaSqFt"))
+                               (progn
+                                 (if pl_ent (entdel pl_ent))
+                                 (vla-EndUndoMark doc)
+                                 (setq undo_started nil)
+                                 (princ (strcat "\n[DAGAREA] Region rejected ("
+                                                (rtos area_sqft 2 2)
+                                                " sq.ft < Min Plot Area "
+                                                (rtos (dag:sv cfg "MinAreaSqFt") 2 2) " sq.ft)."))
+                               )
+                               (progn
+                                 (if (= (dag:sv cfg "InsertText") "Yes")
+                                   (progn
+                                     (dag:ensure-layer (dag:sv cfg "TextLayer") 3)
+                                     (setq tht (dag:sv cfg "TextHeight"))
+                                     (if (<= tht 0.0)
+                                       (setq tht (max 0.5 (* 0.06 (sqrt area_draw))))
+                                     )
+                                     (setq lbl (strcat (rtos area_sqft 2 2) " sq.ft\\P"
+                                                       (rtos area_dec 2 4) " Dec"))
+                                     (setq txt_ent (dag:make-mtext
+                                                     wcs_center
+                                                     lbl
+                                                     (dag:sv cfg "TextLayer")
+                                                     tht))
+                                   )
+                                 )
+
+                                 (vla-EndUndoMark doc)
+                                 (setq undo_started nil)
+
+                                 (setq created_stack
+                                   (cons (vl-remove nil (list pl_ent txt_ent)) created_stack))
+
+                                 (princ (strcat
+                                          "\n>>> Dag Result: "
+                                          (rtos area_sqft 2 2) " sq.ft | "
+                                          (rtos area_dec 2 4) " Decimal (Shotangsho)"
+                                          " | Vertices: " (itoa (length wcs_pts))
+                                          " | Gaps closed: " (itoa (cdr (assoc "bridges" res)))
+                                        ))
+                               )
+                             )
+                           )
+                         )
+                       )
+                     )
+                   )
+                 )
+               )
+             )
+           )
+         )
+       )
+      )
+    )
+  )
+
+  (setvar "CMDECHO" old_cmdecho)
+  (princ)
+)
+
+;;; ---------------- Help Command: DAGHELP ----------------
+
+(defun c:DAGHELP ()
+  (textscr)
+  (princ "\n=== AUTO DAG AREA (AutoCAD 2007) ===")
+  (princ "\n  DAGAREA  : Click inside any Dag plot on the monochrome TIF map.")
+  (princ "\n             Generates closed LWPOLYLINE + sq.ft & Decimal (Shotangsho) area.")
+  (princ "\n  DAGSET   : Configure gap tolerance, sensitivity, scale factor, layers.")
+  (princ "\n  DAGHELP  : Show this help.")
+  (princ "\n")
+  (princ)
+)
+
+(princ "\n[AUTO DAG AREA] Loaded. Type DAGAREA to start, DAGSET for settings, DAGHELP for help.\n")
+(princ)

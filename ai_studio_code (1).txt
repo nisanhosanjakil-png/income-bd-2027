@@ -1,0 +1,1507 @@
+;;; ============================================================================
+;;; CT MASTER - Professional AutoCAD 2007 Land Area Cutting Application
+;;; Command: CT
+;;; Units: Drawing coordinate units in inches
+;;; Conversion:
+;;;   1 shotangsho = 435.6 sq ft = 62,726.4 sq inches
+;;;   1 sq ft      = 144.0 sq inches
+;;; Compatibility: AutoCAD 2007+ (AutoLISP + Visual LISP ActiveX + ACIS Region)
+;;; ============================================================================
+
+(vl-load-com)
+
+;;; ----------------------------------------------------------------------------
+;;; 2D Vector & Geometry Utilities
+;;; ----------------------------------------------------------------------------
+
+(defun ct:vadd (a b)
+  (list (+ (car a) (car b)) (+ (cadr a) (cadr b)))
+)
+
+(defun ct:vsub (a b)
+  (list (- (car a) (car b)) (- (cadr a) (cadr b)))
+)
+
+(defun ct:vscale (v s)
+  (list (* (car v) s) (* (cadr v) s))
+)
+
+(defun ct:vdot (a b)
+  (+ (* (car a) (car b)) (* (cadr a) (cadr b)))
+)
+
+(defun ct:vcross (a b)
+  (- (* (car a) (cadr b)) (* (cadr a) (car b)))
+)
+
+(defun ct:vlen (v)
+  (sqrt (+ (* (car v) (car v)) (* (cadr v) (cadr v))))
+)
+
+(defun ct:vdist (a b / dx dy)
+  (setq dx (- (car b) (car a))
+        dy (- (cadr b) (cadr a))
+  )
+  (sqrt (+ (* dx dx) (* dy dy)))
+)
+
+(defun ct:vunit (v / d)
+  (setq d (ct:vlen v))
+  (if (> d 1e-12)
+    (list (/ (car v) d) (/ (cadr v) d))
+    nil
+  )
+)
+
+(defun ct:vperp (v)
+  (list (- (cadr v)) (car v))
+)
+
+(defun ct:wcs->cocs (ptWcs normVec centerOcs / ocsPt)
+  (setq ocsPt (trans ptWcs 0 normVec))
+  (list (- (car ocsPt) (car centerOcs))
+        (- (cadr ocsPt) (cadr centerOcs))
+  )
+)
+
+(defun ct:cocs->wcs (pt2d normVec centerOcs)
+  (trans (list (+ (car pt2d) (car centerOcs))
+               (+ (cadr pt2d) (cadr centerOcs))
+               (caddr centerOcs)
+         )
+         normVec
+         0
+  )
+)
+
+(defun ct:safe-delete (obj)
+  (if (and obj
+           (= (type obj) 'VLA-OBJECT)
+           (not (vlax-erased-p obj))
+           (vlax-write-enabled-p obj)
+      )
+    (vl-catch-all-apply 'vla-Delete (list obj))
+  )
+)
+
+(defun ct:cleanup-list (lst / item)
+  (foreach item lst
+    (cond
+      ((= (type item) 'VLA-OBJECT) (ct:safe-delete item))
+      ((and (= (type item) 'ENAME) (entget item)) (entdel item))
+    )
+  )
+)
+
+;;; ----------------------------------------------------------------------------
+;;; Entity Normal, OCS Bounding Box, and LWPOLYLINE Construction
+;;; ----------------------------------------------------------------------------
+
+(defun ct:get-normal (ent / ed norm len)
+  (setq ed   (entget ent)
+        norm (cdr (assoc 210 ed))
+  )
+  (if norm
+    (setq len (sqrt (+ (* (car norm) (car norm))
+                       (* (cadr norm) (cadr norm))
+                       (* (caddr norm) (caddr norm))
+                    )
+              )
+    )
+    (setq len 0.0)
+  )
+  (if (> len 1e-9)
+    (list (/ (car norm) len) (/ (cadr norm) len) (/ (caddr norm) len))
+    '(0.0 0.0 1.0)
+  )
+)
+
+(defun ct:get-bbox-ocs (vlaObj normVec refPtWcs / minVar maxVar pMin pMax
+                                                  xs ys zs corners x y z ocsPt
+                                                  minX maxX minY maxY elev)
+  (vla-GetBoundingBox vlaObj 'minVar 'maxVar)
+  (setq pMin    (vlax-safearray->list minVar)
+        pMax    (vlax-safearray->list maxVar)
+        xs      (list (car pMin) (car pMax))
+        ys      (list (cadr pMin) (cadr pMax))
+        zs      (list (caddr pMin) (caddr pMax))
+        corners nil
+  )
+  (foreach x xs
+    (foreach y ys
+      (foreach z zs
+        (setq ocsPt   (trans (list x y z) 0 normVec)
+              corners (cons ocsPt corners)
+        )
+      )
+    )
+  )
+  (setq minX (apply 'min (mapcar 'car corners))
+        maxX (apply 'max (mapcar 'car corners))
+        minY (apply 'min (mapcar 'cadr corners))
+        maxY (apply 'max (mapcar 'cadr corners))
+        elev (if refPtWcs
+               (caddr (trans refPtWcs 0 normVec))
+               (caddr (car corners))
+             )
+  )
+  (list (list minX minY) (list maxX maxY) elev)
+)
+
+(defun ct:extract-lwpoly-segs (ent isClosed / ed curPt curBulge segs pair
+                                              lastSeg seg cleaned prevPt prevB)
+  (setq ed       (entget ent)
+        curPt    nil
+        curBulge 0.0
+        segs     nil
+  )
+  (foreach pair ed
+    (cond
+      ((= (car pair) 10)
+       (if curPt
+         (setq segs (cons (list curPt curBulge) segs))
+       )
+       (setq curPt    (list (cadr pair) (caddr pair))
+             curBulge 0.0
+       )
+      )
+      ((= (car pair) 42)
+       (setq curBulge (cdr pair))
+      )
+    )
+  )
+  (if curPt
+    (setq segs (cons (list curPt curBulge) segs))
+  )
+  (setq segs (reverse segs))
+
+  ;; On open polylines, AutoCAD ignores the final vertex's bulge.
+  ;; Clear it BEFORE duplicate-tail removal so an earlier closing arc is preserved.
+  (if (and (not isClosed) (> (length segs) 1))
+    (progn
+      (setq lastSeg (last segs)
+            segs    (append (reverse (cdr (reverse segs)))
+                            (list (list (car lastSeg) 0.0))
+                    )
+      )
+    )
+  )
+
+  ;; Clean zero-length consecutive straight duplicate vertices
+  (setq cleaned nil)
+  (foreach seg segs
+    (if (null cleaned)
+      (setq cleaned (list seg))
+      (progn
+        (setq prevPt (caar cleaned)
+              prevB  (cadar cleaned)
+        )
+        (if (and (< (ct:vdist prevPt (car seg)) 1e-7)
+                 (< (abs prevB) 1e-7)
+            )
+          (setq cleaned (cons (list prevPt (cadr seg)) (cdr cleaned)))
+          (setq cleaned (cons seg cleaned))
+        )
+      )
+    )
+  )
+  (setq cleaned (reverse cleaned))
+
+  ;; Drop redundant tail vertex if it coincides with first vertex and has zero bulge
+  (if (and (> (length cleaned) 2)
+           (< (ct:vdist (caar cleaned) (car (last cleaned))) 1e-7)
+           (< (abs (cadr (last cleaned))) 1e-7)
+      )
+    (setq cleaned (reverse (cdr (reverse cleaned))))
+  )
+  cleaned
+)
+
+(defun ct:make-lwpoly-ent (segs elev normVec layerName closedFlag / dxf)
+  (setq dxf
+    (append
+      (list
+        '(0 . "LWPOLYLINE")
+        '(100 . "AcDbEntity")
+        (cons 8 layerName)
+        '(100 . "AcDbPolyline")
+        (cons 90 (length segs))
+        (cons 70 (if closedFlag 1 0))
+        (cons 38 elev)
+      )
+      (apply 'append
+        (mapcar
+          (function
+            (lambda (s)
+              (list (list 10 (caar s) (cadar s))
+                    (cons 42 (cadr s))
+              )
+            )
+          )
+          segs
+        )
+      )
+      (list (cons 210 normVec))
+    )
+  )
+  (entmakex dxf)
+)
+
+;;; ----------------------------------------------------------------------------
+;;; ACIS Region Creation, Explosion, and Exact Bulge Reconstruction
+;;; ----------------------------------------------------------------------------
+
+(defun ct:add-region-list (space vlaEnts / n sa i item res lst reg extra)
+  (setq n (length vlaEnts))
+  (if (= n 0)
+    nil
+    (progn
+      (setq sa (vlax-make-safearray vlax-vbObject (cons 0 (1- n)))
+            i  0
+      )
+      (foreach item vlaEnts
+        (vlax-safearray-put-element sa i item)
+        (setq i (1+ i))
+      )
+      (setq res (vl-catch-all-apply 'vla-AddRegion (list space sa)))
+      (if (and (not (vl-catch-all-error-p res))
+               (= (type res) 'VARIANT)
+          )
+        (progn
+          (setq lst (vlax-safearray->list (vlax-variant-value res)))
+          (if lst
+            (progn
+              (setq reg (car lst))
+              (foreach extra (cdr lst) (ct:safe-delete extra))
+              reg
+            )
+            nil
+          )
+        )
+        nil
+      )
+    )
+  )
+)
+
+(defun ct:add-region (space vlaEnt)
+  (ct:add-region-list space (list vlaEnt))
+)
+
+;;; Exact bulge from 3 centered OCS 2D points (A = start, B = end, M = arc midpoint).
+;;; Immune to AcDbArc Normal = (0 0 -1) flips and edge reversals.
+(defun ct:calc-bulge (pA pB pM / chordVec chordLen midChord sagVec sagLen mag crossVal)
+  (setq chordVec (ct:vsub pB pA)
+        chordLen (ct:vlen chordVec)
+  )
+  (if (< chordLen 1e-11)
+    0.0
+    (progn
+      (setq midChord (ct:vscale (ct:vadd pA pB) 0.5)
+            sagVec   (ct:vsub pM midChord)
+            sagLen   (ct:vlen sagVec)
+            mag      (/ (* 2.0 sagLen) chordLen)
+            crossVal (ct:vcross chordVec sagVec)
+      )
+      (if (< crossVal 0.0)
+        mag
+        (- mag)
+      )
+    )
+  )
+)
+
+;;; Recursively explodes a Region into curve primitives without deleting rootReg.
+(defun ct:explode-region-to-curves (rootReg / queue out curItem curObj isTemp
+                                             expRes expLst subObj)
+  (setq queue (list (cons rootReg nil))
+        out   nil
+  )
+  (while queue
+    (setq curItem (car queue)
+          queue   (cdr queue)
+          curObj  (car curItem)
+          isTemp  (cdr curItem)
+    )
+    (if (and curObj (not (vlax-erased-p curObj)))
+      (progn
+        (setq expRes (vl-catch-all-apply 'vla-Explode (list curObj)))
+        (if isTemp (ct:safe-delete curObj))
+        (if (and (not (vl-catch-all-error-p expRes))
+                 (= (type expRes) 'VARIANT)
+            )
+          (progn
+            (setq expLst (vlax-safearray->list (vlax-variant-value expRes)))
+            (foreach subObj expLst
+              (if (and subObj (not (vlax-erased-p subObj)))
+                (if (= (vla-get-ObjectName subObj) "AcDbRegion")
+                  (setq queue (cons (cons subObj T) queue))
+                  (setq out (cons subObj out))
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+  out
+)
+
+;;; Chains centered OCS 2D edges (pStart pEnd isArc pMid) into simple closed loops.
+(defun ct:chain-curves (edges / loops e0 loopStart curPt b0 segs closedOk
+                                bestIdx bestDist bestRev idx edge dS dE
+                                pA pB bNext newEdges item splitIdx maxSplit
+                                subLoop prefix foundSplit s)
+  (setq loops nil)
+  (while edges
+    (setq e0        (car edges)
+          edges     (cdr edges)
+          loopStart (car e0)
+          curPt     (cadr e0)
+          b0        (if (caddr e0)
+                      (ct:calc-bulge loopStart curPt (cadddr e0))
+                      0.0
+                    )
+          segs      (list (list loopStart b0))
+          closedOk  nil
+    )
+    (while (and (not closedOk) edges)
+      (setq bestIdx  nil
+            bestDist 1e99
+            bestRev  nil
+            idx      0
+      )
+      (foreach edge edges
+        (setq dS (ct:vdist curPt (car edge))
+              dE (ct:vdist curPt (cadr edge))
+        )
+        (if (< dS bestDist)
+          (setq bestDist dS bestIdx idx bestRev nil)
+        )
+        (if (< dE bestDist)
+          (setq bestDist dE bestIdx idx bestRev T)
+        )
+        (setq idx (1+ idx))
+      )
+      (if (or (null bestIdx) (> bestDist 1e-2))
+        (setq edges nil)
+        (progn
+          (setq edge     (nth bestIdx edges)
+                newEdges nil
+                idx      0
+          )
+          (foreach item edges
+            (if (/= idx bestIdx)
+              (setq newEdges (cons item newEdges))
+            )
+            (setq idx (1+ idx))
+          )
+          (setq edges (reverse newEdges))
+
+          (if bestRev
+            (setq pA (cadr edge) pB (car edge))
+            (setq pA (car edge)  pB (cadr edge))
+          )
+          (setq bNext (if (caddr edge)
+                        (ct:calc-bulge pA pB (cadddr edge))
+                        0.0
+                      )
+          )
+
+          ;; Pinch-vertex / figure-8 check against interior vertices in reversed segs.
+          ;; segs is reversed: index 0 is newest vertex, last index is loopStart.
+          (setq foundSplit nil
+                splitIdx   1
+                maxSplit   (- (length segs) 2)
+          )
+          (while (and (<= splitIdx maxSplit) (not foundSplit))
+            (if (<= (ct:vdist curPt (car (nth splitIdx segs))) 1e-5)
+              (setq foundSplit T)
+              (setq splitIdx (1+ splitIdx))
+            )
+          )
+          (if foundSplit
+            (progn
+              ;; idx <= splitIdx in reversed segs -> cons produces forward subLoop;
+              ;; idx > splitIdx reversed -> keeps reversed prefix order for segs.
+              (setq subLoop nil
+                    prefix  nil
+                    idx     0
+              )
+              (foreach s segs
+                (if (<= idx splitIdx)
+                  (setq subLoop (cons s subLoop))
+                  (setq prefix (cons s prefix))
+                )
+                (setq idx (1+ idx))
+              )
+              (setq segs (reverse prefix))
+              (if (or (> (length subLoop) 2)
+                      (and (= (length subLoop) 2)
+                           (or (> (abs (cadar subLoop)) 1e-7)
+                               (> (abs (cadadr subLoop)) 1e-7)
+                           )
+                      )
+                  )
+                (setq loops (cons subLoop loops))
+              )
+            )
+          )
+
+          ;; Append segment starting at curPt (gap-free continuity)
+          (setq segs  (cons (list curPt bNext) segs)
+                curPt pB
+          )
+          (if (and (>= (length segs) 2)
+                   (or (<= (ct:vdist curPt loopStart) 1e-5)
+                       (and (null edges) (<= (ct:vdist curPt loopStart) 1e-2))
+                   )
+              )
+            (setq closedOk T)
+          )
+        )
+      )
+    )
+    (if closedOk
+      (progn
+        (setq segs (reverse segs))
+        (if (or (> (length segs) 2)
+                (and (= (length segs) 2)
+                     (or (> (abs (cadar segs)) 1e-7)
+                         (> (abs (cadadr segs)) 1e-7)
+                     )
+                )
+            )
+          (setq loops (cons segs loops))
+        )
+      )
+    )
+  )
+  (reverse loops)
+)
+
+;;; Converts a solved Region (centered at origin in OCS) into closed polylines
+;;; wherever geometry supports it (with REGION fallback only for Spline/Ellipse
+;;; or unexpected chain failure).
+;;; Returns: (list listOfNewEnames usedRegionFallback)
+(defun ct:region->outputs (regObj normVec centerOcs layerName
+                           / curves hasNonArc circleSegs edges obj objName
+                             cen2d rad sp ep mp pS pE pM createdEnts loops lp
+                             ocsSegs newEnt copyReg shiftWcs)
+  (setq curves      (ct:explode-region-to-curves regObj)
+        hasNonArc   nil
+        createdEnts nil
+  )
+  (foreach obj curves
+    (setq objName (vla-get-ObjectName obj))
+    (if (or (= objName "AcDbSpline") (= objName "AcDbEllipse"))
+      (setq hasNonArc T)
+    )
+  )
+
+  (if hasNonArc
+    (progn
+      (ct:cleanup-list curves)
+      (setq copyReg  (vla-Copy regObj)
+            shiftWcs (ct:cocs->wcs '(0.0 0.0) normVec centerOcs)
+      )
+      (vla-Move copyReg (vlax-3d-point '(0.0 0.0 0.0)) (vlax-3d-point shiftWcs))
+      (vla-put-Layer copyReg layerName)
+      (list (list (vlax-vla-object->ename copyReg)) T)
+    )
+    (progn
+      (setq edges nil)
+      (foreach obj curves
+        (setq objName (vla-get-ObjectName obj))
+        (cond
+          ((= objName "AcDbCircle")
+           (setq cen2d (ct:wcs->cocs (vlax-get obj 'Center) normVec centerOcs)
+                 rad   (vla-get-Radius obj)
+                 circleSegs
+                   (list
+                     (list (list (+ (car cen2d) rad) (cadr cen2d)) 1.0)
+                     (list (list (- (car cen2d) rad) (cadr cen2d)) 1.0)
+                   )
+                 ocsSegs
+                   (mapcar
+                     (function
+                       (lambda (s)
+                         (list (list (+ (caar s) (car centerOcs))
+                                     (+ (cadar s) (cadr centerOcs))
+                               )
+                               (cadr s)
+                         )
+                       )
+                     )
+                     circleSegs
+                   )
+                 newEnt (ct:make-lwpoly-ent ocsSegs (caddr centerOcs) normVec layerName T)
+           )
+           (if newEnt (setq createdEnts (cons newEnt createdEnts)))
+          )
+          ((= objName "AcDbLine")
+           (setq pS (ct:wcs->cocs (vlax-curve-getStartPoint obj) normVec centerOcs)
+                 pE (ct:wcs->cocs (vlax-curve-getEndPoint obj) normVec centerOcs)
+           )
+           (if (> (ct:vdist pS pE) 1e-8)
+             (setq edges (cons (list pS pE nil nil) edges))
+           )
+          )
+          ((= objName "AcDbArc")
+           (setq sp (vlax-curve-getStartParam obj)
+                 ep (vlax-curve-getEndParam obj)
+                 mp (* 0.5 (+ sp ep))
+                 pS (ct:wcs->cocs (vlax-curve-getStartPoint obj) normVec centerOcs)
+                 pE (ct:wcs->cocs (vlax-curve-getEndPoint obj) normVec centerOcs)
+                 pM (ct:wcs->cocs (vlax-curve-getPointAtParam obj mp) normVec centerOcs)
+           )
+           (if (> (ct:vdist pS pE) 1e-8)
+             (setq edges (cons (list pS pE T pM) edges))
+           )
+          )
+        )
+      )
+      (ct:cleanup-list curves)
+
+      (setq loops (ct:chain-curves (reverse edges)))
+      (foreach lp loops
+        (setq ocsSegs
+          (mapcar
+            (function
+              (lambda (s)
+                (list (list (+ (caar s) (car centerOcs))
+                            (+ (cadar s) (cadr centerOcs))
+                      )
+                      (cadr s)
+                )
+              )
+            )
+            lp
+          )
+        )
+        (setq newEnt (ct:make-lwpoly-ent ocsSegs (caddr centerOcs) normVec layerName T))
+        (if newEnt (setq createdEnts (cons newEnt createdEnts)))
+      )
+
+      ;; Safety fallback if chaining failed unexpectedly on valid Region
+      (if (null createdEnts)
+        (progn
+          (setq copyReg  (vla-Copy regObj)
+                shiftWcs (ct:cocs->wcs '(0.0 0.0) normVec centerOcs)
+          )
+          (vla-Move copyReg (vlax-3d-point '(0.0 0.0 0.0)) (vlax-3d-point shiftWcs))
+          (vla-put-Layer copyReg layerName)
+          (list (list (vlax-vla-object->ename copyReg)) T)
+        )
+        (list (reverse createdEnts) nil)
+      )
+    )
+  )
+)
+
+;;; ----------------------------------------------------------------------------
+;;; Half-Plane Region Booleans & Area Evaluation (Centered OCS 2D)
+;;; ----------------------------------------------------------------------------
+
+(defun ct:make-halfplane-region (space ptOnLine dirU dirN bboxCenter diag normVec
+                                 / off q r p1 p2 p3 p4 segs hpEnt hpVla hpReg)
+  (setq off  (ct:vdot (ct:vsub bboxCenter ptOnLine) dirU)
+        q    (ct:vadd ptOnLine (ct:vscale dirU off))
+        r    (max (* 2.5 diag) 100.0)
+        p1   (ct:vsub q (ct:vscale dirU r))
+        p2   (ct:vadd q (ct:vscale dirU r))
+        p3   (ct:vadd p2 (ct:vscale dirN (* 2.0 r)))
+        p4   (ct:vadd p1 (ct:vscale dirN (* 2.0 r)))
+        segs (list (list p1 0.0) (list p2 0.0) (list p3 0.0) (list p4 0.0))
+        hpEnt (ct:make-lwpoly-ent segs 0.0 normVec "0" T)
+  )
+  (if hpEnt
+    (progn
+      (setq hpVla (vlax-ename->vla-object hpEnt)
+            hpReg (ct:add-region space hpVla)
+      )
+      (ct:safe-delete hpVla)
+      hpReg
+    )
+    nil
+  )
+)
+
+(defun ct:halfplane-area (space baseReg ptOnLine dirU dirN bboxCenter diag normVec
+                          / acInt hpReg copyReg errRes areaVal)
+  (setq acInt   (if (boundp 'acIntersection) acIntersection 1)
+        hpReg   (ct:make-halfplane-region space ptOnLine dirU dirN bboxCenter diag normVec)
+        areaVal nil
+  )
+  (if hpReg
+    (progn
+      (setq copyReg (vla-Copy baseReg)
+            errRes  (vl-catch-all-apply 'vla-Boolean (list copyReg acInt hpReg))
+      )
+      (ct:safe-delete hpReg)
+      (cond
+        ((vl-catch-all-error-p errRes)
+         (ct:safe-delete copyReg)
+         (setq areaVal nil)
+        )
+        ((vlax-erased-p copyReg)
+         (setq areaVal 0.0)
+        )
+        (T
+         (setq areaVal (vla-get-Area copyReg))
+         (ct:safe-delete copyReg)
+        )
+      )
+    )
+  )
+  areaVal
+)
+
+(defun ct:split-region (space baseReg ptOnLine dirU dirN bboxCenter diag normVec
+                        / acInt acSub hp1 hp2 cutReg remReg err1 err2)
+  (setq acInt  (if (boundp 'acIntersection) acIntersection 1)
+        acSub  (if (boundp 'acSubtraction) acSubtraction 2)
+        hp1    (ct:make-halfplane-region space ptOnLine dirU dirN bboxCenter diag normVec)
+        hp2    (ct:make-halfplane-region space ptOnLine dirU dirN bboxCenter diag normVec)
+        cutReg (vla-Copy baseReg)
+        remReg (vla-Copy baseReg)
+  )
+  (if (or (null hp1) (null hp2))
+    (progn
+      (ct:safe-delete hp1)
+      (ct:safe-delete hp2)
+      (ct:safe-delete cutReg)
+      (ct:safe-delete remReg)
+      nil
+    )
+    (progn
+      (setq err1 (vl-catch-all-apply 'vla-Boolean (list cutReg acInt hp1)))
+      (ct:safe-delete hp1)
+      (setq err2 (vl-catch-all-apply 'vla-Boolean (list remReg acSub hp2)))
+      (ct:safe-delete hp2)
+      (if (or (vl-catch-all-error-p err1)
+              (vl-catch-all-error-p err2)
+              (vlax-erased-p cutReg)
+              (vlax-erased-p remReg)
+          )
+        (progn
+          (ct:safe-delete cutReg)
+          (ct:safe-delete remReg)
+          nil
+        )
+        (list cutReg remReg)
+      )
+    )
+  )
+)
+
+;;; ----------------------------------------------------------------------------
+;;; Numerical Solvers: S Mode (Parallel) and X Mode (Fixed-Point Pivot)
+;;; ----------------------------------------------------------------------------
+
+(defun ct:solve-s-mode (space baseReg gP1 gP2 sidePt totalArea reqSqIn
+                        bboxMin bboxMax bboxCenter diag normVec
+                        / dirU dirN sideDot corners projs dMin dMax pad
+                          lo hi iter mid ptMid areaMid done dBest ptBest)
+  (setq dirU (ct:vunit (ct:vsub gP2 gP1)))
+  (if (null dirU)
+    (list nil "Guide line has zero length.")
+    (progn
+      (setq dirN    (ct:vperp dirU)
+            sideDot (ct:vdot (ct:vsub sidePt gP1) dirN)
+      )
+      (if (< (abs sideDot) 1e-8)
+        (list nil "Picked point lies directly on the guide line.")
+        (progn
+          (if (< sideDot 0.0)
+            (setq dirN (ct:vscale dirN -1.0))
+          )
+          (setq corners
+            (list
+              bboxMin
+              (list (car bboxMax) (cadr bboxMin))
+              bboxMax
+              (list (car bboxMin) (cadr bboxMax))
+            )
+          )
+          (setq projs (mapcar (function (lambda (p) (ct:vdot p dirN))) corners)
+                dMin  (apply 'min projs)
+                dMax  (apply 'max projs)
+                pad   (* 1e-4 diag)
+                lo    (- dMin pad)
+                hi    (+ dMax pad)
+                iter  0
+                done  nil
+          )
+          ;; Area on +dirN side decreases monotonically from totalArea to 0
+          (while (and (< iter 58) (not done))
+            (setq mid     (* 0.5 (+ lo hi))
+                  ptMid   (ct:vscale dirN mid)
+                  areaMid (ct:halfplane-area space baseReg ptMid dirU dirN bboxCenter diag normVec)
+            )
+            (if (null areaMid)
+              (setq areaMid (ct:halfplane-area space baseReg
+                                               (ct:vscale dirN (+ mid (* 1e-7 diag)))
+                                               dirU dirN bboxCenter diag normVec))
+            )
+            (if (null areaMid)
+              (setq lo (+ lo (* 0.01 (- hi lo))))
+              (cond
+                ((<= (abs (- areaMid reqSqIn)) 1e-5)
+                 (setq lo mid hi mid done T)
+                )
+                ((> areaMid reqSqIn)
+                 (setq lo mid)
+                )
+                (T
+                 (setq hi mid)
+                )
+              )
+            )
+            (if (< (- hi lo) (* 1e-11 diag))
+              (setq done T)
+            )
+            (setq iter (1+ iter))
+          )
+          (setq dBest  (* 0.5 (+ lo hi))
+                ptBest (ct:vscale dirN dBest)
+          )
+          (list T ptBest dirU dirN)
+        )
+      )
+    )
+  )
+)
+
+(defun ct:x-eval-area (space baseReg pFixed u0 n0 theta
+                       bboxCenter diag normVec / u n a)
+  (setq u (ct:vadd (ct:vscale u0 (cos theta)) (ct:vscale n0 (sin theta)))
+        n (ct:vadd (ct:vscale u0 (- (sin theta))) (ct:vscale n0 (cos theta)))
+        a (ct:halfplane-area space baseReg pFixed u n bboxCenter diag normVec)
+  )
+  (if (null a)
+    (progn
+      (setq theta (+ theta 1e-7)
+            u (ct:vadd (ct:vscale u0 (cos theta)) (ct:vscale n0 (sin theta)))
+            n (ct:vadd (ct:vscale u0 (- (sin theta))) (ct:vscale n0 (cos theta)))
+            a (ct:halfplane-area space baseReg pFixed u n bboxCenter diag normVec)
+      )
+    )
+  )
+  a
+)
+
+(defun ct:x-scan-branch (space baseReg pFixed u0 n0 a0 step sign
+                         totalArea reqSqIn stopAtBoundary
+                         bboxCenter diag normVec
+                         / theta prevTheta prevA currA k maxSteps bracket minA maxA stopScan)
+  (setq prevTheta 0.0
+        prevA     a0
+        minA      a0
+        maxA      a0
+        bracket   nil
+        stopScan  nil
+        k         1
+        maxSteps  60
+  )
+  (while (and (<= k maxSteps) (not bracket) (not stopScan))
+    (setq theta (* sign k step)
+          currA (ct:x-eval-area space baseReg pFixed u0 n0 theta
+                                bboxCenter diag normVec)
+    )
+    (if currA
+      (progn
+        (if (< currA minA) (setq minA currA))
+        (if (> currA maxA) (setq maxA currA))
+        (if (<= (* (- prevA reqSqIn) (- currA reqSqIn)) 0.0)
+          (setq bracket (list prevTheta theta prevA currA))
+          (progn
+            ;; Avoid crossing boundary tangent onto opposite ray on interior cuts
+            (if (and stopAtBoundary
+                     (or (<= currA 1e-6) (>= currA (- totalArea 1e-6)))
+                )
+              (setq stopScan T)
+            )
+            ;; On edge-anchored sweep starting at 0, stop once full parcel is swept
+            (if (and (not stopAtBoundary)
+                     (> prevA 1e-4)
+                     (>= currA (- totalArea 1e-6))
+                )
+              (setq stopScan T)
+            )
+            (setq prevTheta theta
+                  prevA     currA
+            )
+          )
+        )
+      )
+    )
+    (setq k (1+ k))
+  )
+  (list bracket minA maxA)
+)
+
+(defun ct:x-search-side (space baseReg pFixed u0 n0 a0 totalArea reqSqIn
+                         stopAtBoundary bboxCenter diag normVec
+                         / step aPlus aMinus dirs res1 res2 bracket minA maxA
+                           tLo tHi aLo aHi iter done tMid aMid tBest uBest nBest)
+  (setq step   (/ pi 60.0) ; 3-degree scan step
+        aPlus  (ct:x-eval-area space baseReg pFixed u0 n0 step bboxCenter diag normVec)
+        aMinus (ct:x-eval-area space baseReg pFixed u0 n0 (- step) bboxCenter diag normVec)
+  )
+  (if (not stopAtBoundary)
+    ;; Starting at a0 ~ 0: scan into parcel (whichever side grows > 0 first)
+    (if (> (if aPlus aPlus -1.0) (if aMinus aMinus -1.0))
+      (setq dirs '(1.0 -1.0))
+      (setq dirs '(-1.0 1.0))
+    )
+    ;; Interior cut: scan first in direction moving closer to reqSqIn
+    (if (< (abs (- (if aPlus aPlus 1e99) reqSqIn))
+           (abs (- (if aMinus aMinus 1e99) reqSqIn)))
+      (setq dirs '(1.0 -1.0))
+      (setq dirs '(-1.0 1.0))
+    )
+  )
+
+  (setq res1    (ct:x-scan-branch space baseReg pFixed u0 n0 a0 step (car dirs)
+                                  totalArea reqSqIn stopAtBoundary bboxCenter diag normVec)
+        bracket (car res1)
+        minA    (cadr res1)
+        maxA    (caddr res1)
+  )
+  (if (null bracket)
+    (progn
+      (setq res2    (ct:x-scan-branch space baseReg pFixed u0 n0 a0 step (cadr dirs)
+                                      totalArea reqSqIn stopAtBoundary bboxCenter diag normVec)
+            bracket (car res2)
+            minA    (min minA (cadr res2))
+            maxA    (max maxA (caddr res2))
+      )
+    )
+  )
+
+  (if (null bracket)
+    (list nil minA maxA)
+    (progn
+      (setq tLo  (car bracket)
+            tHi  (cadr bracket)
+            aLo  (caddr bracket)
+            aHi  (cadddr bracket)
+            iter 0
+            done nil
+      )
+      (while (and (< iter 58) (not done))
+        (setq tMid (* 0.5 (+ tLo tHi))
+              aMid (ct:x-eval-area space baseReg pFixed u0 n0 tMid bboxCenter diag normVec)
+        )
+        (if (null aMid)
+          (setq tLo (+ tLo (* 0.01 (- tHi tLo))))
+          (cond
+            ((<= (abs (- aMid reqSqIn)) 1e-5)
+             (setq tLo tMid tHi tMid done T)
+            )
+            ((<= (* (- aLo reqSqIn) (- aMid reqSqIn)) 0.0)
+             (setq tHi tMid aHi aMid)
+            )
+            (T
+             (setq tLo tMid aLo aMid)
+            )
+          )
+        )
+        (if (< (abs (- tHi tLo)) 1e-11)
+          (setq done T)
+        )
+        (setq iter (1+ iter))
+      )
+      (setq tBest (* 0.5 (+ tLo tHi))
+            uBest (ct:vadd (ct:vscale u0 (cos tBest)) (ct:vscale n0 (sin tBest)))
+            nBest (ct:vadd (ct:vscale u0 (- (sin tBest))) (ct:vscale n0 (cos tBest)))
+      )
+      (list T pFixed uBest nBest)
+    )
+  )
+)
+
+;;; X Mode solver without a second side-selection click.
+;;; Uses guide line direction from fixedPt toward the moving endpoint:
+;;;   - Boundary/external guide line: sweeps anchored wedge from 0 -> reqSqIn.
+;;;   - Interior guide line: selects side closest to reqSqIn (ties -> left of u0),
+;;;     falling back to opposite side if pivot constraints prevent reaching reqSqIn.
+(defun ct:solve-x-mode (space baseReg pFixed gP1 gP2 totalArea reqSqIn
+                        bboxCenter diag normVec
+                        / d1 d2 u0 nLeft nRight aLeft0 aRight0
+                          nPri aPri nAlt aAlt stopBnd res1 res2 minA maxA)
+  (setq d1 (ct:vdist pFixed gP1)
+        d2 (ct:vdist pFixed gP2)
+        u0 (if (>= d2 d1)
+             (ct:vunit (ct:vsub gP2 pFixed))
+             (ct:vunit (ct:vsub gP1 pFixed))
+           )
+  )
+  (if (null u0)
+    (setq u0 (ct:vunit (ct:vsub gP2 gP1)))
+  )
+  (if (null u0)
+    (list nil "Guide line has zero length.")
+    (progn
+      (setq nLeft   (ct:vperp u0)
+            nRight  (ct:vscale nLeft -1.0)
+            aLeft0  (ct:halfplane-area space baseReg pFixed u0 nLeft bboxCenter diag normVec)
+      )
+      (if (null aLeft0) (setq aLeft0 0.0))
+      (setq aRight0 (max 0.0 (- totalArea aLeft0)))
+
+      (cond
+        ;; Case 1: Guide line on/outside boundary on left side -> sweep from aLeft0 = 0
+        ((<= aLeft0 1e-4)
+         (setq nPri nLeft aPri 0.0 nAlt nil stopBnd nil)
+        )
+        ;; Case 2: Guide line on/outside boundary on right side -> sweep from aRight0 = 0
+        ((<= aRight0 1e-4)
+         (setq nPri nRight aPri 0.0 nAlt nil stopBnd nil)
+        )
+        ;; Case 3: Guide line cuts through interior -> pick side closest to reqSqIn
+        (T
+         (setq stopBnd T)
+         (if (<= (abs (- aLeft0 reqSqIn)) (+ (abs (- aRight0 reqSqIn)) 1e-3))
+           (setq nPri nLeft  aPri aLeft0  nAlt nRight aAlt aRight0)
+           (setq nPri nRight aPri aRight0 nAlt nLeft  aAlt aLeft0)
+         )
+        )
+      )
+
+      (setq res1 (ct:x-search-side space baseReg pFixed u0 nPri aPri
+                                   totalArea reqSqIn stopBnd bboxCenter diag normVec))
+      (if (car res1)
+        res1
+        (if nAlt
+          (progn
+            (setq res2 (ct:x-search-side space baseReg pFixed u0 nAlt aAlt
+                                         totalArea reqSqIn stopBnd bboxCenter diag normVec))
+            (if (car res2)
+              res2
+              (progn
+                (setq minA (min (cadr res1) (cadr res2))
+                      maxA (max (caddr res1) (caddr res2))
+                )
+                (list nil
+                      (strcat "Requested area cannot be achieved around the selected fixed point. Achievable range: "
+                              (rtos (/ minA 62726.4) 2 4) " to "
+                              (rtos (/ maxA 62726.4) 2 4) " shotangsho."
+                      )
+                )
+              )
+            )
+          )
+          (list nil
+                (strcat "Requested area cannot be achieved around the selected fixed point. Achievable range: "
+                        (rtos (/ (cadr res1) 62726.4) 2 4) " to "
+                        (rtos (/ (caddr res1) 62726.4) 2 4) " shotangsho."
+                )
+          )
+        )
+      )
+    )
+  )
+)
+
+;;; ----------------------------------------------------------------------------
+;;; Input Boundary Validation & Working Region Preparation
+;;; ----------------------------------------------------------------------------
+
+(defun ct:create-working-region (space ent / vlaEnt objName ed flags normVec refPt
+                                             bboxInfo bboxMin bboxMax elev
+                                             centerOcs shiftWcs isClosed pS pE
+                                             gap ans segs ocsSegs tempEnt tempVla
+                                             baseReg pM bArc pS2 pE2 pM2 pSc pEc lineVla)
+  (setq vlaEnt  (vlax-ename->vla-object ent)
+        objName (vla-get-ObjectName vlaEnt)
+        ed      (entget ent)
+  )
+  (if (not (member objName '("AcDbPolyline" "AcDb2dPolyline" "AcDbCircle"
+                             "AcDbEllipse" "AcDbSpline" "AcDbArc")))
+    (list nil (strcat "Unsupported boundary entity type: " objName))
+    (progn
+      (if (= objName "AcDb2dPolyline")
+        (setq flags (cdr (assoc 70 ed)))
+        (setq flags 0)
+      )
+      (if (and (= objName "AcDb2dPolyline")
+               (/= (logand flags (+ 8 16 64)) 0)
+          )
+        (list nil "3D Polylines and Meshes are not supported. Use a 2D planar boundary.")
+        (progn
+          (setq normVec   (ct:get-normal ent)
+                refPt     (if (= objName "AcDbCircle")
+                            (vlax-get vlaEnt 'Center)
+                            (vlax-curve-getStartPoint ent)
+                          )
+                bboxInfo  (ct:get-bbox-ocs vlaEnt normVec refPt)
+                bboxMin   (car bboxInfo)
+                bboxMax   (cadr bboxInfo)
+                elev      (caddr bboxInfo)
+                centerOcs (list (* 0.5 (+ (car bboxMin) (car bboxMax)))
+                                (* 0.5 (+ (cadr bboxMin) (cadr bboxMax)))
+                                elev
+                          )
+                shiftWcs  (ct:cocs->wcs '(0.0 0.0) normVec centerOcs)
+          )
+          (setq isClosed
+            (if (= objName "AcDbCircle")
+              T
+              (vlax-curve-isClosed ent)
+            )
+          )
+          (if (not isClosed)
+            (progn
+              (setq pS  (vlax-curve-getStartPoint ent)
+                    pE  (vlax-curve-getEndPoint ent)
+                    gap (distance pS pE)
+              )
+              (if (> gap 1e-6)
+                (progn
+                  (grdraw (trans pS 0 1) (trans pE 0 1) 2 1)
+                  (initget "Yes No")
+                  (setq ans
+                    (getkword
+                      (strcat "\nIncomplete boundary detected (open gap = "
+                              (rtos gap 2 4)
+                              " in). Connect open endpoints with a straight line? [Yes/No] <Yes>: "
+                      )
+                    )
+                  )
+                  (redraw)
+                  (if (= ans "No")
+                    (setq isClosed 'USER-CANCEL)
+                    (setq isClosed 'CLOSE-IT)
+                  )
+                )
+                (setq isClosed 'CLOSE-IT)
+              )
+            )
+          )
+
+          (if (= isClosed 'USER-CANCEL)
+            (list nil "Operation cancelled by user due to open boundary.")
+            (progn
+              (cond
+                ((= objName "AcDbPolyline")
+                 (setq segs (ct:extract-lwpoly-segs ent (= isClosed T))
+                       ocsSegs
+                         (mapcar
+                           (function
+                             (lambda (s)
+                               (list (list (- (caar s) (car centerOcs))
+                                           (- (cadar s) (cadr centerOcs))
+                                     )
+                                     (cadr s)
+                               )
+                             )
+                           )
+                           segs
+                         )
+                       tempEnt (ct:make-lwpoly-ent ocsSegs 0.0 normVec "0" T)
+                       tempVla (if tempEnt (vlax-ename->vla-object tempEnt) nil)
+                 )
+                 (if tempVla
+                   (progn
+                     (setq baseReg (ct:add-region space tempVla))
+                     (ct:safe-delete tempVla)
+                   )
+                 )
+                )
+                ((= objName "AcDbArc")
+                 (setq pS2     (ct:wcs->cocs (vlax-curve-getStartPoint ent) normVec centerOcs)
+                       pE2     (ct:wcs->cocs (vlax-curve-getEndPoint ent) normVec centerOcs)
+                       pM      (vlax-curve-getPointAtParam ent
+                                 (* 0.5 (+ (vlax-curve-getStartParam ent)
+                                           (vlax-curve-getEndParam ent))))
+                       pM2     (ct:wcs->cocs pM normVec centerOcs)
+                       bArc    (ct:calc-bulge pS2 pE2 pM2)
+                       ocsSegs (list (list pS2 bArc) (list pE2 0.0))
+                       tempEnt (ct:make-lwpoly-ent ocsSegs 0.0 normVec "0" T)
+                       tempVla (if tempEnt (vlax-ename->vla-object tempEnt) nil)
+                 )
+                 (if tempVla
+                   (progn
+                     (setq baseReg (ct:add-region space tempVla))
+                     (ct:safe-delete tempVla)
+                   )
+                 )
+                )
+                ((or (= objName "AcDbSpline") (= objName "AcDbEllipse"))
+                 (setq tempVla (vla-Copy vlaEnt))
+                 (if (not (equal shiftWcs '(0.0 0.0 0.0) 1e-9))
+                   (vla-Move tempVla (vlax-3d-point shiftWcs) (vlax-3d-point '(0.0 0.0 0.0)))
+                 )
+                 (if (and (= isClosed 'CLOSE-IT) (> gap 1e-6))
+                   (progn
+                     (setq pSc     (mapcar '- pS shiftWcs)
+                           pEc     (mapcar '- pE shiftWcs)
+                           lineVla (vla-AddLine space (vlax-3d-point pSc) (vlax-3d-point pEc))
+                           baseReg (ct:add-region-list space (list tempVla lineVla))
+                     )
+                     (ct:safe-delete lineVla)
+                   )
+                   (setq baseReg (ct:add-region space tempVla))
+                 )
+                 (ct:safe-delete tempVla)
+                )
+                (T
+                 ;; AcDb2dPolyline, AcDbCircle
+                 (setq tempVla (vla-Copy vlaEnt))
+                 (if (not (equal shiftWcs '(0.0 0.0 0.0) 1e-9))
+                   (vla-Move tempVla (vlax-3d-point shiftWcs) (vlax-3d-point '(0.0 0.0 0.0)))
+                 )
+                 (if (and (= isClosed 'CLOSE-IT)
+                          (vlax-property-available-p tempVla 'Closed T)
+                     )
+                   (vl-catch-all-apply 'vla-put-Closed
+                     (list tempVla (if (boundp ':vlax-true) :vlax-true 1)))
+                 )
+                 (setq baseReg (ct:add-region space tempVla))
+                 (ct:safe-delete tempVla)
+                )
+              )
+
+              (if (null baseReg)
+                (list nil "Could not build valid closed region. Check for self-intersections or non-planar curves.")
+                (progn
+                  (setq bboxInfo (ct:get-bbox-ocs baseReg normVec nil))
+                  (list T
+                        baseReg
+                        normVec
+                        centerOcs
+                        (cdr (assoc 8 ed))
+                        (car bboxInfo)
+                        (cadr bboxInfo)
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+)
+
+;;; Extracts straight guide line endpoints in WCS from LINE, XLINE, RAY, or polyline segment.
+(defun ct:get-guide-line (sel / ent pickWcs vlaEnt objName ed p1 p2 dir
+                                closest param endParam idx arcLen chordLen)
+  (setq ent     (car sel)
+        pickWcs (trans (cadr sel) 1 0)
+        vlaEnt  (vlax-ename->vla-object ent)
+        objName (vla-get-ObjectName vlaEnt)
+        ed      (entget ent)
+  )
+  (cond
+    ((= objName "AcDbLine")
+     (setq p1 (cdr (assoc 10 ed))
+           p2 (cdr (assoc 11 ed))
+     )
+     (if (> (distance p1 p2) 1e-8)
+       (list T p1 p2)
+       (list nil "Selected guide line has zero length.")
+     )
+    )
+    ((or (= objName "AcDbXline") (= objName "AcDbRay"))
+     (setq p1  (cdr (assoc 10 ed))
+           dir (cdr (assoc 11 ed))
+           p2  (mapcar '+ p1 dir)
+     )
+     (list T p1 p2)
+    )
+    ((or (= objName "AcDbPolyline") (= objName "AcDb2dPolyline"))
+     (setq closest  (vlax-curve-getClosestPointTo ent pickWcs)
+           param    (vlax-curve-getParamAtPoint ent closest)
+           endParam (vlax-curve-getEndParam ent)
+           idx      (fix param)
+     )
+     (if (>= idx endParam)
+       (setq idx (max 0 (fix (- endParam 1.0))))
+     )
+     (setq p1       (vlax-curve-getPointAtParam ent idx)
+           p2       (vlax-curve-getPointAtParam ent (min endParam (+ idx 1.0)))
+           chordLen (distance p1 p2)
+           arcLen   (- (vlax-curve-getDistAtParam ent (min endParam (+ idx 1.0)))
+                       (vlax-curve-getDistAtParam ent idx))
+     )
+     (cond
+       ((< chordLen 1e-8)
+        (list nil "Selected polyline segment has zero length.")
+       )
+       ((> (abs (- arcLen chordLen)) 1e-4)
+        (list nil "Selected polyline segment is curved. Pick a straight guide line or straight segment.")
+       )
+       (T
+        (list T p1 p2)
+       )
+     )
+    )
+    (T
+     (list nil (strcat "Unsupported cutting guide entity: " objName ". Select a LINE or straight polyline segment."))
+    )
+  )
+)
+
+;;; ----------------------------------------------------------------------------
+;;; Visual Preview & Formatting Helpers
+;;; ----------------------------------------------------------------------------
+
+(defun ct:draw-preview-line (ptOnLine dirU bboxCenter diag normVec centerOcs
+                             / off q pA pB pAw pBw)
+  (setq off (ct:vdot (ct:vsub bboxCenter ptOnLine) dirU)
+        q   (ct:vadd ptOnLine (ct:vscale dirU off))
+        pA  (ct:vsub q (ct:vscale dirU (* 1.2 diag)))
+        pB  (ct:vadd q (ct:vscale dirU (* 1.2 diag)))
+        pAw (ct:cocs->wcs pA normVec centerOcs)
+        pBw (ct:cocs->wcs pB normVec centerOcs)
+  )
+  (grdraw (trans pAw 0 1) (trans pBw 0 1) 1 1)
+)
+
+(defun ct:fmt-area (sqIn / shot sqft)
+  (setq shot (/ sqIn 62726.4)
+        sqft (/ sqIn 144.0)
+  )
+  (strcat (rtos shot 2 4) " shotangsho ("
+          (rtos sqft 2 2) " sq ft / "
+          (rtos sqIn 2 2) " sq in)"
+  )
+)
+
+;;; ----------------------------------------------------------------------------
+;;; Main Command: CT
+;;; ----------------------------------------------------------------------------
+
+(defun c:CT (/ *error* doc space spaceTry oldCmd oldOsm oldDim
+               undoStarted tempRegs
+               selBnd entBnd selGuide resGuide gP1w gP2w
+               resWork baseReg normVec centerOcs origLayer bboxMin bboxMax
+               bboxCenter diag totalArea reqShot reqSqIn mode
+               gP1 gP2 gDirU sideUcs sidePt fixedUcs fixedPt
+               solveRes cutPt cutDirU cutDirN splitRegs cutReg remReg
+               cutArea remArea outCut outRem cutEnts remEnts fb1 fb2 errDiff)
+
+  (setq doc         (vla-get-ActiveDocument (vlax-get-acad-object))
+        space       (vla-get-ModelSpace doc)
+        oldCmd      (getvar "CMDECHO")
+        oldOsm      (getvar "OSMODE")
+        oldDim      (getvar "DIMZIN")
+        undoStarted nil
+        tempRegs    nil
+  )
+
+  ;; Local error handler for safe cleanup and sysvar restoration
+  (defun *error* (msg)
+    (redraw)
+    (ct:cleanup-list tempRegs)
+    (if undoStarted
+      (vl-catch-all-apply 'vla-EndUndoMark (list doc))
+    )
+    (if oldCmd (setvar "CMDECHO" oldCmd))
+    (if oldOsm (setvar "OSMODE" oldOsm))
+    (if oldDim (setvar "DIMZIN" oldDim))
+    (if (and msg
+             (not (member msg '("Function cancelled" "quit / exit abort" "console break")))
+        )
+      (princ (strcat "\n[CT MASTER Error] " msg))
+      (princ "\nCommand cancelled.")
+    )
+    (princ)
+  )
+
+  (setvar "CMDECHO" 0)
+  (setvar "DIMZIN" 0)
+  (vla-StartUndoMark doc)
+  (setq undoStarted T)
+
+  (princ "\n=== CT MASTER : Land Area Cutting Tool ===")
+
+  ;; Step 1: Select land parcel boundary
+  (setq selBnd (entsel "\n1. Select land parcel boundary: "))
+  (if (null selBnd)
+    (princ "\nCommand cancelled.")
+    (progn
+      (setq entBnd   (car selBnd)
+            spaceTry (vl-catch-all-apply 'vla-ObjectIDToObject
+                       (list doc (vla-get-OwnerID (vlax-ename->vla-object entBnd))))
+      )
+      (if (and (not (vl-catch-all-error-p spaceTry))
+               (= (type spaceTry) 'VLA-OBJECT)
+          )
+        (setq space spaceTry)
+      )
+      (setq resWork (ct:create-working-region space entBnd))
+      (if (not (car resWork))
+        (princ (strcat "\n[Error] " (cadr resWork)))
+        (progn
+          (setq baseReg    (nth 1 resWork)
+                normVec    (nth 2 resWork)
+                centerOcs  (nth 3 resWork)
+                origLayer  (nth 4 resWork)
+                bboxMin    (nth 5 resWork)
+                bboxMax    (nth 6 resWork)
+                tempRegs   (cons baseReg tempRegs)
+                bboxCenter (ct:vscale (ct:vadd bboxMin bboxMax) 0.5)
+                diag       (max (ct:vdist bboxMin bboxMax) 1.0)
+                totalArea  (vla-get-Area baseReg)
+          )
+          (princ (strcat "\n   Total parcel area: " (ct:fmt-area totalArea)))
+
+          ;; Step 2: Select cutting guide line
+          (setq selGuide (entsel "\n2. Select cutting guide line: "))
+          (if (null selGuide)
+            (princ "\nCommand cancelled.")
+            (progn
+              (setq resGuide (ct:get-guide-line selGuide))
+              (if (not (car resGuide))
+                (princ (strcat "\n[Error] " (cadr resGuide)))
+                (progn
+                  (setq gP1w (cadr resGuide)
+                        gP2w (caddr resGuide)
+                        gP1  (ct:wcs->cocs gP1w normVec centerOcs)
+                        gP2  (ct:wcs->cocs gP2w normVec centerOcs)
+                  )
+                  ;; Step 3: Required land area in shotangsho
+                  (initget 6) ; disallow 0 and negative
+                  (setq reqShot (getreal "\n3. Enter required land area in shotangsho: "))
+                  (if (null reqShot)
+                    (princ "\nCommand cancelled.")
+                    (progn
+                      (setq reqSqIn (* reqShot 62726.4))
+                      (if (>= reqSqIn (- totalArea 1e-3))
+                        (princ
+                          (strcat "\n[Error] Requested area ("
+                                  (rtos reqShot 2 4)
+                                  " shotangsho) equals or exceeds total parcel area ("
+                                  (rtos (/ totalArea 62726.4) 2 4)
+                                  " shotangsho)."
+                          )
+                        )
+                        (progn
+                          ;; Step 4: Choose S or X mode
+                          (initget 1 "S X")
+                          (setq mode (getkword "\n4. Choose cutting mode [S (Parallel)/X (Fixed-point pivot)]: "))
+                          (if (null mode)
+                            (princ "\nCommand cancelled.")
+                            (progn
+                              (setq solveRes nil)
+                              (cond
+                                ((= mode "S")
+                                 (ct:draw-preview-line gP1 (ct:vunit (ct:vsub gP2 gP1))
+                                                       bboxCenter diag normVec centerOcs)
+                                 (setq sideUcs (getpoint "\nPick a point on the side to cut: "))
+                                 (redraw)
+                                 (if sideUcs
+                                   (progn
+                                     (setq sidePt   (ct:wcs->cocs (trans sideUcs 1 0) normVec centerOcs)
+                                           solveRes (ct:solve-s-mode space baseReg gP1 gP2 sidePt
+                                                                     totalArea reqSqIn bboxMin bboxMax
+                                                                     bboxCenter diag normVec)
+                                     )
+                                   )
+                                   (princ "\nCommand cancelled.")
+                                 )
+                                )
+                                ((= mode "X")
+                                 (setvar "OSMODE" (logior oldOsm 1 2 512)) ; END, MID, NEA
+                                 (setq fixedUcs (getpoint "\nSelect the fixed point on the guide line: "))
+                                 (setvar "OSMODE" oldOsm)
+                                 (if (null fixedUcs)
+                                   (princ "\nCommand cancelled.")
+                                   (progn
+                                     ;; Project picked point strictly onto infinite straight guide line
+                                     (setq fixedPt  (ct:wcs->cocs (trans fixedUcs 1 0) normVec centerOcs)
+                                           gDirU    (ct:vunit (ct:vsub gP2 gP1))
+                                           fixedPt  (ct:vadd gP1
+                                                      (ct:vscale gDirU
+                                                        (ct:vdot (ct:vsub fixedPt gP1) gDirU)))
+                                           solveRes (ct:solve-x-mode space baseReg fixedPt gP1 gP2
+                                                                     totalArea reqSqIn bboxCenter diag normVec)
+                                     )
+                                   )
+                                 )
+                                )
+                              )
+
+                              ;; Step 5 & 6: Split & Create Output Closed Boundaries
+                              (if solveRes
+                                (if (not (car solveRes))
+                                  (princ (strcat "\n[Error] " (cadr solveRes)))
+                                  (progn
+                                    (setq cutPt     (nth 1 solveRes)
+                                          cutDirU   (nth 2 solveRes)
+                                          cutDirN   (nth 3 solveRes)
+                                          splitRegs (ct:split-region space baseReg cutPt cutDirU cutDirN
+                                                                     bboxCenter diag normVec)
+                                    )
+                                    (if (null splitRegs)
+                                      (princ "\n[Error] Failed to split boundary at computed cut line.")
+                                      (progn
+                                        (setq cutReg   (car splitRegs)
+                                              remReg   (cadr splitRegs)
+                                              tempRegs (cons cutReg (cons remReg tempRegs))
+                                              cutArea  (vla-get-Area cutReg)
+                                              remArea  (vla-get-Area remReg)
+                                              outCut   (ct:region->outputs cutReg normVec centerOcs origLayer)
+                                              outRem   (ct:region->outputs remReg normVec centerOcs origLayer)
+                                              cutEnts  (car outCut)
+                                              remEnts  (car outRem)
+                                              fb1      (cadr outCut)
+                                              fb2      (cadr outRem)
+                                              errDiff  (abs (- (/ cutArea 62726.4) reqShot))
+                                        )
+                                        (princ "\n=== CT MASTER : Cut Completed ===")
+                                        (princ (strcat "\n   Mode               : "
+                                                       (if (= mode "S") "S (Parallel)" "X (Fixed-Point Pivot)")))
+                                        (princ (strcat "\n   Requested Area     : " (ct:fmt-area reqSqIn)))
+                                        (princ (strcat "\n   Cut Parcel Area    : " (ct:fmt-area cutArea)
+                                                       (if (> (length cutEnts) 1)
+                                                         (strcat " [" (itoa (length cutEnts)) " disconnected polylines]")
+                                                         ""
+                                                       )))
+                                        (princ (strcat "\n   Remaining Area     : " (ct:fmt-area remArea)
+                                                       (if (> (length remEnts) 1)
+                                                         (strcat " [" (itoa (length remEnts)) " disconnected polylines]")
+                                                         ""
+                                                       )))
+                                        (princ (strcat "\n   Area Deviation     : " (rtos errDiff 2 6) " shotangsho"))
+                                        (princ (strcat "\n   Output Layer       : " origLayer " (Original boundary & guide preserved)"))
+                                        (if (or fb1 fb2)
+                                          (princ "\n   Note: Non-circular Spline/Ellipse or complex Region edge preserved as exact REGION.")
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+
+  ;; Clean up all working Regions and restore environment
+  (ct:cleanup-list tempRegs)
+  (redraw)
+  (if undoStarted (vla-EndUndoMark doc))
+  (setvar "CMDECHO" oldCmd)
+  (setvar "OSMODE" oldOsm)
+  (setvar "DIMZIN" oldDim)
+  (princ)
+)
+
+(princ "\nCT MASTER loaded successfully. Type CT to run.")
+(princ)
